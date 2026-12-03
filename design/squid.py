@@ -2,6 +2,50 @@ import numpy as np
 
 from qiskit_metal import draw, Dict
 from qiskit_metal.qlibrary.core import QComponent
+from shapely.geometry import box
+from shapely.ops import unary_union
+
+
+def flux_gap_start_x(cuts, inner_x, arm_y, half_width, side):
+    """x where a flux line's gap first meets the slab, walking out from the
+    stem along the slab's own band (arm_y +/- half_width).
+
+    cuts: the flux line's gap regions (its 'cut' paths buffered to full width).
+    Returns None if the gap never crosses the band."""
+    far_x = inner_x - side * 10.0  # 10 mm outward: further than any flux line
+    band = box(min(inner_x, far_x), arm_y - half_width,
+               max(inner_x, far_x), arm_y + half_width)
+    hit = unary_union(cuts).intersection(band)
+    if hit.is_empty:
+        return None
+    minx, _, maxx, _ = hit.bounds
+    return maxx if side == 1 else minx
+
+
+def end_slab_at_flux_line(squid, flux_line):
+    """Set the SQUID slab's outer end to where `flux_line`'s gap starts, using
+    the flux line's real geometry, then rebuild the SQUID.
+
+    Call after the flux line is built. Returns the new slab_end_from_t in mm,
+    or None (slab unchanged) if the flux line's gap doesn't cross the slab
+    or slab mode is off."""
+    if not squid.use_slab:
+        return None
+    paths = squid.design.qgeometry.tables["path"]
+    rows = paths[(paths["component"] == flux_line.id) & paths["subtract"]]
+    # A route's 'cut' path is the trace plus both gaps; its edge is where the
+    # gap starts.
+    cuts = [r.geometry.buffer(r.width / 2, cap_style=2) for r in rows.itertuples()]
+    p = squid.p
+    end_x = flux_gap_start_x(cuts, squid.arm_inner_x, squid.arm_y,
+                             p.side_arm_width / 2, p.transmon_side)
+    if end_x is None:
+        print("end_slab_at_flux_line: the flux line's gap doesn't cross the slab; slab unchanged.")
+        return None
+    end_from_t = (squid.t_center_x - end_x) * p.transmon_side
+    squid.options.squid_opt.slab_end_from_t = f"{end_from_t}mm"
+    squid.rebuild()
+    return end_from_t
 
 class Squid(QComponent):
 
@@ -64,6 +108,17 @@ class Squid(QComponent):
     
             layer_60_length_1="1.5um",
             layer_60_length_2="1.46805875um", #the jjs live on a different layer than the squid.
+
+            # SLAB MODE: draw only the connection arm, with no T cutout, extended
+            # outward (same width, y and layer as the arm). It starts where the
+            # arm starts (0.5 um inside the stem) and ends `slab_end_from_t`
+            # past the T centre (the squid_center pin), away from the stem.
+            # The SQUID, JJs and T cutouts are not drawn; the pins are still made.
+            slab="False",
+            # Default = inner gap edge of the notebook's flux line end:
+            # 27.5um (offset from the T) - 2.5um (half the 5um trace) - 3um gap.
+            # Change it if the flux line moves.
+            slab_end_from_t="22um",
         ),
 
         transmon_side = "1",
@@ -79,11 +134,40 @@ class Squid(QComponent):
     def make(self):
         p = self.parse_options()
 
+        # In slab mode every part (connection arm, T cutouts, SQUID body, JJs)
+        # is still built and placed as usual (so the pins and
+        # extension_plate_center are unchanged) but not drawn; make_slab then
+        # draws the extended arm.
+        self.use_slab = str(p.squid_opt.get("slab", "False")).lower() in ("true", "1", "yes")
+
         pin_center = self.make_connection_arm(p, p.stem_x, p.attach_y, p.stem_width)
-        
+
         self.extension_plate_center = self.make_squid(p, p.squid_opt, pin_center[0], pin_center[1])
 
         self.make_t_si(p, self.extension_plate_center[0], self.extension_plate_center[1])
+
+        if self.use_slab:
+            self.make_slab(p)
+
+    def add_poly(self, name, geom, layer, subtract=False):
+        """Draw a polygon, except in slab mode."""
+        if not self.use_slab:
+            self.add_qgeometry("poly", {name: geom}, layer=layer, subtract=subtract)
+
+    def make_slab(self, p):
+        """The connection arm with no T cutout, extended from where the arm
+        starts (overlapping the stem) to `slab_end_from_t` past the T centre.
+        Same width, y and layer as the arm."""
+        # The arm points in -x for transmon_side 1 and +x for -1.
+        far_x = self.t_center_x - p.transmon_side * p.squid_opt.slab_end_from_t
+        slab_length = abs(far_x - self.arm_inner_x)
+        slab = draw.rectangle(
+            slab_length,
+            p.side_arm_width,
+            (far_x + self.arm_inner_x) / 2,
+            self.arm_y
+        )
+        self.add_qgeometry("poly", {"slab": slab}, layer=int(p.t_layer), subtract=False)
 
 
         
@@ -324,17 +408,8 @@ class Squid(QComponent):
         # completed polygon vertex on the 5 nm manufacturing grid.
         design_layer60 = draw.shapely.set_precision(design_layer60, 0.000005)
         
-        geom = {"design": design1}
-
-    
-
-        self.add_qgeometry("poly", geom, layer=int(p.layer), subtract=False)
-        self.add_qgeometry(
-            "poly",
-            {"jj_layer60": design_layer60},
-            layer=60,
-            subtract=False
-        )
+        self.add_poly("design", design1, layer=int(p.layer))
+        self.add_poly("jj_layer60", design_layer60, layer=60)
         return x_coordinate_extension_plate, y_coordinate_extension_plate
 
     def jj_squid(self, sides_lengths, rectangle_width, rectangle_length):
@@ -423,12 +498,7 @@ class Squid(QComponent):
             yoff=center_y - local_t_centroid.y
         )
 
-        self.add_qgeometry(
-            "poly",
-            {"t_si": t_cutout_shape_si},
-            layer=int(p.t_layer),
-            subtract=True
-        )
+        self.add_poly("t_si", t_cutout_shape_si, layer=int(p.t_layer), subtract=True)
     def side_arm_placement_and_cutout(self, side_arm, mini_t_horizontal_rectangle, mini_t_vertical_rectangle, p, stem_x, attach_y, stem_width):
             "specifies the two transmon_side of the side arm"
             y_side_arm = attach_y + p.side_arm_move_y
@@ -502,12 +572,7 @@ class Squid(QComponent):
 
         arm_with_cutout = arm.difference(t_cutout).buffer(0)
 
-        self.add_qgeometry(
-            "poly",
-            {"connection_arm": arm_with_cutout},
-            layer=int(p.t_layer),
-            subtract=False
-        )
+        self.add_poly("connection_arm", arm_with_cutout, layer=int(p.t_layer))
 
         if p.transmon_side == 1:
             stem_edge_x = stem_x - stem_width / 2
@@ -515,6 +580,11 @@ class Squid(QComponent):
             stem_edge_x = stem_x + stem_width / 2
 
         arm_y = attach_y + p.side_arm_move_y
+        # Used by make_slab: the arm's inner end (0.5 um inside the stem, so the
+        # slab overlaps and merges with the transmon) and its centre line.
+        self.arm_inner_x = arm.bounds[2] if p.transmon_side == 1 else arm.bounds[0]
+        self.arm_y = arm_y
+        self.t_center_x = t_center_x
 
         pin_points = np.array([
             [stem_edge_x, arm_y - p.side_arm_width / 2],
